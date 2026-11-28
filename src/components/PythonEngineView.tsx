@@ -18,28 +18,28 @@ const PYTHON_FILES: PythonFileSpec[] = [
     id: 'preprocessor',
     filename: 'preprocessor.py',
     summary:
-      '3x–4x cv2.INTER_CUBIC upscaling (<2400px), edge-preserving cv2.bilateralFilter, and automatic Otsu thresholding (cv2.THRESH_OTSU).',
+      '2× cv2.INTER_LANCZOS4 upscaling (<2400px), morphological-closing shading normalization for 3D gradients, noise-aware bilateral smoothing, border-safe polarity guard, and Otsu/Sauvola thresholding.',
     content: preprocessorSource,
   },
   {
     id: 'vectorizer',
     filename: 'vectorizer.py',
     summary:
-      'Dual-mode CNC & Contour engine: Single Hairline EDT ridge thinning + tangent-enforced A arcs, plus Contour / Logo mode (cv2.approxPolyDP epsilon=0.5px collinear straight-edge merge, <0.5° H/V snap, >38° corner Beziers, and compound fill-rule="evenodd" outer+hole grouping).',
+      'CAD/CAM dual-engine reconstruction: Organic Curve (>45° corner locking + G1 Schneider Cubic Béziers), Polygonal Fretwork (zero Beziers + largest-perimeter containment), EDT centerline thinning + Taubin/metric Ø snap, Tile/Motif Repeat array + seam weld, Shapely CAM validator, and R2010 DXF export.',
     content: vectorizerSource,
   },
   {
     id: 'app',
     filename: 'app.py',
     summary:
-      'FastAPI POST /vectorize endpoint accepting target_width_mm and mode (auto | cad_centerline | contour_logo) with Side-by-Side / Red-vs-Cyan Overlay Diff viewer.',
+      'FastAPI POST /vectorize (auto | cad_centerline | polygonal_fretwork | organic_curve | contour_logo, tile repeat, kerf/bridge/hole validation, symmetry) and POST /export-dxf (ASCII R2010 DXF in mm).',
     content: appSource,
   },
   {
     id: 'requirements',
     filename: 'requirements.txt',
     summary:
-      'Pinned Python dependencies for OpenCV, SciPy, scikit-image, Pillow, NumPy, and FastAPI.',
+      'Pinned Python dependencies for OpenCV, SciPy, scikit-image, Shapely, ezdxf, Pillow, NumPy, and FastAPI.',
     content: requirementsSource,
   },
 ];
@@ -70,9 +70,9 @@ export function PythonEngineView() {
     <main className="flex-1 max-w-6xl w-full mx-auto p-6 flex flex-col gap-5">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">CNC Python Reconstruction Engine</h1>
+          <h1 className="text-xl font-bold text-slate-900">CNC CAD/CAM Python Engine</h1>
           <p className="text-sm text-slate-600 mt-1">
-            Inspect or download the deterministic Python CNC &amp; Contour pipeline powered by OpenCV, SciPy, scikit-image, Pillow, and FastAPI.
+            Inspect or download the deterministic Python CNC pipeline powered by OpenCV, SciPy, scikit-image, Shapely, ezdxf, and FastAPI.
           </p>
         </div>
 

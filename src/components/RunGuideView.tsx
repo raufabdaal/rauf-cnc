@@ -41,12 +41,12 @@ export function RunGuideView() {
       <div>
         <h1 className="text-xl font-bold text-slate-900">CNC Python Setup &amp; API Guide</h1>
         <p className="text-sm text-slate-600 mt-1">
-          Run the deterministic 3-stage CNC reconstruction server locally with zero external APIs or manual threshold tuning.
+          Run the deterministic 3-stage CNC CAD/CAM SVG &amp; DXF reconstruction server locally.
         </p>
       </div>
 
       <CommandBlock
-        title="01. Create virtual environment and install CNC dependencies"
+        title="01. Create virtual environment and install CAD/CAM dependencies"
         command={`python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
@@ -59,18 +59,20 @@ pip install -r requirements.txt`}
       />
 
       <CommandBlock
-        title="03. Reconstruct CAD-ready millimeter SVG via POST /vectorize"
+        title="03. Reconstruct millimeter SVG or R2010 DXF via POST /vectorize"
         command={`curl -X POST "http://127.0.0.1:8000/vectorize" \\
   -F "file=@bracket.png" \\
   -F "target_width_mm=100" \\
   -F "mode=auto" \\
-  -F "response_format=svg" \\
-  --output bracket.svg`}
+  -F "kerf_mm=0.2" \\
+  -F "min_bridge_mm=1.0" \\
+  -F "response_format=dxf" \\
+  --output bracket.dxf`}
       />
 
       <section className="bg-white border border-slate-200 rounded-md overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 text-xs font-semibold text-slate-900">
-          POST /vectorize Form Parameters
+          POST /vectorize &amp; POST /export-dxf Parameters
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
@@ -87,25 +89,31 @@ pip install -r requirements.txt`}
                 <td className="py-2.5 px-4 font-mono">file</td>
                 <td className="py-2.5 px-4 font-mono">UploadFile</td>
                 <td className="py-2.5 px-4 font-mono">Required</td>
-                <td className="py-2.5 px-4">PNG, JPG, or WebP technical drawing, lattice, or logo artwork.</td>
+                <td className="py-2.5 px-4">PNG, JPG, or WebP mechanical drawing, fretwork lattice, or logo.</td>
               </tr>
               <tr>
                 <td className="py-2.5 px-4 font-mono">target_width_mm</td>
                 <td className="py-2.5 px-4 font-mono">float</td>
                 <td className="py-2.5 px-4 font-mono tabular-nums">100.0</td>
-                <td className="py-2.5 px-4">Physical part width in millimeters applied to SVG dimensions and viewBox.</td>
+                <td className="py-2.5 px-4">Physical part width in millimeters applied to SVG viewBox and DXF coordinates.</td>
               </tr>
               <tr>
                 <td className="py-2.5 px-4 font-mono">mode</td>
-                <td className="py-2.5 px-4 font-mono">auto | cad_centerline | contour_logo</td>
+                <td className="py-2.5 px-4 font-mono">auto | cad_centerline | polygonal_fretwork | contour_logo</td>
                 <td className="py-2.5 px-4 font-mono">auto</td>
-                <td className="py-2.5 px-4">Auto-detects stroke-width variance or forces single-stroke CAD centerline vs closed cutout contour mode.</td>
+                <td className="py-2.5 px-4">Auto-routes CAD single-stroke, zero-Bezier polygonal fretwork, or filled graphic contour mode.</td>
+              </tr>
+              <tr>
+                <td className="py-2.5 px-4 font-mono">kerf_mm / min_bridge_mm / min_hole_mm</td>
+                <td className="py-2.5 px-4 font-mono">float</td>
+                <td className="py-2.5 px-4 font-mono tabular-nums">0.2 / 1.0 / 0.8</td>
+                <td className="py-2.5 px-4">CNC machine thresholds used by the Shapely CAM manufacturability validator.</td>
               </tr>
               <tr>
                 <td className="py-2.5 px-4 font-mono">response_format</td>
-                <td className="py-2.5 px-4 font-mono">json | svg</td>
+                <td className="py-2.5 px-4 font-mono">json | svg | dxf</td>
                 <td className="py-2.5 px-4 font-mono">json</td>
-                <td className="py-2.5 px-4">Returns structured metrics + SVG payload or downloadable image/svg+xml.</td>
+                <td className="py-2.5 px-4">Returns structured CAM metrics, millimeter SVG XML, or ASCII R2010 DXF CAD file.</td>
               </tr>
             </tbody>
           </table>
