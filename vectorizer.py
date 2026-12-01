@@ -56,6 +56,25 @@ except ImportError:  # pragma: no cover - optional in minimal test envs
     _HAS_EZDXF = False
 
 from preprocessor import ImageSource, PreprocessResult, compute_auto_min_area_px2, preprocess_for_cnc
+from vector_document import (
+    CircleEntity,
+    ContourEntity,
+    GeometryEntity,
+    PrimitiveGeometryEntity,
+    VectorDocument,
+    VectorDocumentMetadata,
+    apply_tile_repeat_to_entities,
+    build_vector_document,
+    contour_segments_to_svg_d,
+    count_document_primitives,
+    create_circle_entity,
+    create_contour_or_compound_from_d,
+    enrich_primitive_metadata,
+    export_vector_document_to_dxf,
+    import_svg_to_vector_document,
+    resolve_world_primitives,
+    serialize_vector_document_to_svg,
+)
 
 SVG_NS = "http://www.w3.org/2000/svg"
 ET.register_namespace("", SVG_NS)
@@ -210,6 +229,9 @@ class CncVectorResult:
     centerline_svg: str | None = None
     contour_svg: str | None = None
     dual_view: dict[str, Any] | None = None
+    document: VectorDocument | None = None
+    centerline_document: VectorDocument | None = None
+    contour_document: VectorDocument | None = None
 
 
 def _fmt(val: float, decimals: int = 3) -> str:
@@ -1150,7 +1172,7 @@ def _detect_horizontal_text_row_indices(
         return protected
 
     min_glyph_h_px = max(4.0 * upscale_factor, 0.55 / max(1e-5, scale_mm))
-    max_glyph_h_mm = 36.0
+    max_glyph_h_mm = 45.0
     max_glyph_w_mm = 45.0
 
     cands: list[tuple[int, float, float, float, float, float, float, float, float]] = []
@@ -2838,6 +2860,13 @@ def _fit_cad_non_arc_span(
                 and max_turn >= 30.0
                 and min_turn >= 24.0
             )
+            or (
+                closed
+                and 3 <= dp_vert_count <= 12
+                and poly_err <= max(2.6, 1.15 * upscale_factor)
+                and max_turn >= 45.0
+                and min_turn >= 28.0
+            )
         )
         if poly_err <= max(4.4, 1.45 * upscale_factor) and is_mech_poly:
             welded = _weld_corner_vertices(
@@ -3569,9 +3598,12 @@ def _fit_cubic_bezier_single(
     max_seg_dev = max((_perpendicular_distance(p, p0, p3) for p in seg[1:-1]), default=0.0)
     cp1_dev = _perpendicular_distance(cp1, p0, p3)
     cp2_dev = _perpendicular_distance(cp2, p0, p3)
-    if max(cp1_dev, cp2_dev) > max_seg_dev * 2.5 + 2.0:
-        c1 = min(alpha1, chord * 0.65)
-        c2 = min(alpha2, chord * 0.65)
+    dev_limit = max_seg_dev * 2.5 + 2.0
+    if max(cp1_dev, cp2_dev) > dev_limit:
+        s1 = dev_limit / cp1_dev if cp1_dev > dev_limit else 1.0
+        s2 = dev_limit / cp2_dev if cp2_dev > dev_limit else 1.0
+        c1 = min(alpha1 * s1, chord * 0.65)
+        c2 = min(alpha2 * s2, chord * 0.65)
         cp1 = (p0[0] + t_hat1[0] * c1, p0[1] + t_hat1[1] * c1)
         cp2 = (p3[0] + t_hat2[0] * c2, p3[1] + t_hat2[1] * c2)
 
@@ -3632,7 +3664,9 @@ def _fit_cubic_schneider_g1(
             else:
                 break
 
-    if max_err <= max_error_px or depth >= max_depth or len(seg) < 5:
+    if len(seg) < 5 and depth == 0 and max_err > max_error_px * 2:
+        return [("L", [p]) for p in seg[1:]]
+    if len(seg) < 5 or max_err <= max_error_px or depth >= max_depth:
         return [("C", [b1, b2, b3])]
 
     split_idx = max(2, min(len(seg) - 3, split_idx))
@@ -5731,76 +5765,11 @@ def validate_cam_manufacturability(
     )
 
 
-def export_dxf(svg_xml: str) -> bytes:
-    """Export CAM SVG layers (`outer_perimeter`, `inner_pockets`, `centerlines_score`) to ASCII R2010 DXF in mm."""
-    root = ET.fromstring(svg_xml)
-    vb = (root.attrib.get("viewBox") or "0 0 100 100").split()
-    vb_h = float(vb[3]) if len(vb) >= 4 else 100.0
+def export_dxf(svg_or_doc: str | VectorDocument, version: Literal["R14", "R12", "R2010"] = "R14") -> bytes:
+    """Export canonical VectorDocument or CAM SVG layers to ASCII R12/R14/R2010 DXF in mm ($INSUNITS=4)."""
+    doc = svg_or_doc if isinstance(svg_or_doc, VectorDocument) else import_svg_to_vector_document(svg_or_doc)
+    return export_vector_document_to_dxf(doc, version=version)
 
-    layer_map = {
-        "outer_perimeter": ("OUTER_CUT", 1),
-        "outer_profile": ("OUTER_CUT", 1),
-        "inner_pockets": ("INNER_POCKET", 5),
-        "holes": ("INNER_POCKET", 5),
-        "centerlines_score": ("ETCH_SCORE", 3),
-        "centerlines": ("ETCH_SCORE", 3),
-        "features": ("ETCH_SCORE", 3),
-    }
-
-    if _HAS_EZDXF:
-        doc = ezdxf.new("R2010")
-        doc.units = ezdxf.units.MM
-        doc.header["$INSUNITS"] = 4
-        msp = doc.modelspace()
-        for layer_name, color in {("OUTER_CUT", 1), ("INNER_POCKET", 5), ("ETCH_SCORE", 3)}:
-            if layer_name not in doc.layers:
-                doc.layers.add(layer_name, color=color)
-
-        for grp in root.findall(f"{{{SVG_NS}}}g"):
-            gid = grp.attrib.get("id", "")
-            dxf_layer, _ = layer_map.get(gid, ("OUTER_CUT", 7))
-            for circ in grp.findall(f"{{{SVG_NS}}}circle"):
-                cx = float(circ.attrib["cx"])
-                cy = vb_h - float(circ.attrib["cy"])
-                r = float(circ.attrib["r"])
-                msp.add_circle((cx, cy), radius=r, dxfattribs={"layer": dxf_layer})
-            for p_el in grp.findall(f"{{{SVG_NS}}}path"):
-                d_str = p_el.attrib.get("d", "")
-                segs = _extract_line_segments_from_d(d_str)
-                if not segs:
-                    continue
-                if "Z" in d_str or "z" in d_str:
-                    pts = [(segs[0][0], vb_h - segs[0][1])] + [(s[2], vb_h - s[3]) for s in segs[:-1]]
-                    if len(pts) >= 2:
-                        msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": dxf_layer})
-                else:
-                    for x1, y1, x2, y2 in segs:
-                        msp.add_line((x1, vb_h - y1), (x2, vb_h - y2), dxfattribs={"layer": dxf_layer})
-
-        stream = io.StringIO()
-        doc.write(stream)
-        return stream.getvalue().encode("ascii", errors="replace")
-
-    # Pure-Python ASCII R2010 DXF fallback
-    lines = ["0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1024", "9", "$INSUNITS", "70", "4", "0", "ENDSEC"]
-    lines += ["0", "SECTION", "2", "ENTITIES"]
-    for grp in root.findall(f"{{{SVG_NS}}}g"):
-        gid = grp.attrib.get("id", "")
-        dxf_layer, _ = layer_map.get(gid, ("OUTER_CUT", 7))
-        for circ in grp.findall(f"{{{SVG_NS}}}circle"):
-            cx = float(circ.attrib["cx"])
-            cy = vb_h - float(circ.attrib["cy"])
-            r = float(circ.attrib["r"])
-            lines += ["0", "CIRCLE", "8", dxf_layer, "10", f"{cx:.4f}", "20", f"{cy:.4f}", "40", f"{r:.4f}"]
-        for p_el in grp.findall(f"{{{SVG_NS}}}path"):
-            for x1, y1, x2, y2 in _extract_line_segments_from_d(p_el.attrib.get("d", "")):
-                lines += [
-                    "0", "LINE", "8", dxf_layer,
-                    "10", f"{x1:.4f}", "20", f"{vb_h - y1:.4f}",
-                    "11", f"{x2:.4f}", "21", f"{vb_h - y2:.4f}",
-                ]
-    lines += ["0", "ENDSEC", "0", "EOF", ""]
-    return "\n".join(lines).encode("ascii")
 
 
 def _measure_svg_path_stats(d: str) -> tuple[float, float, float, float, float, float, int, bool] | None:
@@ -6529,116 +6498,169 @@ def vectorize_cnc(
         )
 
     decimals = 2 if resolved_mode == "contour_logo" else 3
-    tile_repeat_applied = False
-    if tile_repeat is not None and tile_repeat.enabled and resolved_mode != "contour_logo":
-        outer_circles, outer_paths, pocket_circles, pocket_paths, centerline_paths, tile_repeat_applied = _apply_tile_repeat(
-            tile_repeat,
-            float(_fmt(target_width_mm, decimals)),
-            float(_fmt(height_mm, decimals)),
-            decimals,
-            outer_circles,
-            outer_paths,
-            pocket_circles,
-            pocket_paths,
-            centerline_paths,
-        )
-        if tile_repeat_applied:
-            all_p = [*outer_paths, *pocket_paths, *centerline_paths]
-            line_count = sum(len(re.findall(r"[LHVZ]", p.d)) for p in all_p)
-            arc_count = sum(p.d.count("A") for p in all_p)
-            bezier_count = sum(p.d.count("C") for p in all_p)
-
-    validation = validate_cam_manufacturability(
-        outer_circles, outer_paths, pocket_circles, pocket_paths,
-        kerf_mm=kerf_mm, min_bridge_mm=min_bridge_mm, min_hole_mm=min_hole_mm,
-    )
-
     w_str = _fmt(target_width_mm, decimals)
     h_str = _fmt(height_mm, decimals)
-    root = ET.Element(
-        f"{{{SVG_NS}}}svg",
-        {"viewBox": f"0 0 {w_str} {h_str}", "width": f"{w_str}mm", "height": f"{h_str}mm"},
-    )
-    is_contour_filled = (
-        (len(outer_paths) + len(outer_circles) > 0)
-        and all(p.fill is not None and p.fill != "none" for p in outer_paths)
-        and all(c.fill is not None and c.fill != "none" for c in outer_circles)
-    )
+    doc_width_mm = float(w_str)
+    doc_height_mm = float(h_str)
     solid_contour = bool(line_art_info["is_line_art"]) and resolved_mode not in ("cad_centerline", "contour_logo")
 
-    def append_layer(layer_id: LayerName, circles: list[CncCircle], paths: list[CncPath], filled: bool = False) -> int:
-        if filled:
-            first_fill = (paths[0].fill if paths else (circles[0].fill if circles else "#000000")) or "#000000"
-            single_fill = (
-                (len(paths) + len(circles) > 0)
-                and all(p.fill == first_fill for p in paths)
-                and all(c.fill == first_fill for c in circles)
-            )
-            attrs = (
-                {"id": layer_id, "fill-rule": "evenodd", "fill": first_fill, "stroke": "none"}
-                if single_fill
-                else {"id": layer_id, "fill-rule": "evenodd", "stroke": "none"}
-            )
-        else:
-            attrs = {
-                "id": layer_id,
-                "fill": "none",
-                "stroke": _LAYER_COLORS.get(layer_id, "#000000"),
-                "stroke-width": "0.1",
-                "stroke-linecap": "round",
-                "stroke-linejoin": "round",
-            }
-            if solid_contour:
-                attrs["stroke-dasharray"] = "none"
-        group = ET.SubElement(root, f"{{{SVG_NS}}}g", attrs)
-        for c in circles:
-            if c.fill is not None and c.fill != "none":
-                c_attrs = {
-                    "cx": _fmt(c.cx, decimals),
-                    "cy": _fmt(c.cy, decimals),
-                    "r": _fmt(c.r, decimals),
-                    "fill": c.fill,
-                    "stroke": c.stroke or "none",
-                }
-            else:
-                c_attrs = {"cx": _fmt(c.cx, decimals), "cy": _fmt(c.cy, decimals), "r": _fmt(c.r, decimals)}
-                if solid_contour:
-                    c_attrs["stroke-dasharray"] = "none"
-                elif c.dashed:
-                    c_attrs["stroke-dasharray"] = "2.5 1.5"
-            ET.SubElement(group, f"{{{SVG_NS}}}circle", c_attrs)
-        for p in paths:
-            if p.fill is not None and p.fill != "none":
-                p_attrs: dict[str, str] = {}
-                if p.fill_rule:
-                    p_attrs["fill-rule"] = p.fill_rule
-                p_attrs["fill"] = p.fill
-                p_attrs["stroke"] = p.stroke or "none"
-                p_attrs["d"] = p.d
-                ET.SubElement(group, f"{{{SVG_NS}}}path", p_attrs)
-            else:
-                p_attrs = {"d": p.d}
-                if solid_contour:
-                    p_attrs["stroke-dasharray"] = "none"
-                elif p.dashed:
-                    p_attrs["stroke-dasharray"] = "2.5 1.5"
-                ET.SubElement(group, f"{{{SVG_NS}}}path", p_attrs)
-        return len(circles) + len(paths)
+    base_primitives: list[PrimitiveGeometryEntity] = []
+    ent_seq = 1
 
-    outer_count = append_layer("outer_perimeter", outer_circles, outer_paths, filled=is_contour_filled)
-    hole_svg_count = append_layer("inner_pockets", pocket_circles, pocket_paths)
-    hole_count = embedded_hole_count if resolved_mode == "contour_logo" else hole_svg_count
-    feature_count = append_layer("centerlines_score", [], centerline_paths)
+    def _next_id(prefix: str) -> str:
+        nonlocal ent_seq
+        eid = f"{prefix}-{ent_seq}"
+        ent_seq += 1
+        return eid
 
-    ET.indent(root, space="  ")
-    svg_xml = f'<?xml version="1.0" encoding="UTF-8"?>\n{ET.tostring(root, encoding="unicode")}\n'
+    for c in outer_circles:
+        base_primitives.append(
+            enrich_primitive_metadata(
+                create_circle_entity(
+                    _next_id("oc"), c.cx, c.cy, c.r, "outer_perimeter",
+                    fill=c.fill, stroke=c.stroke, dashed=c.dashed, is_typography=c.is_typography,
+                ),
+                scale_mm,
+            )
+        )
+    for p in outer_paths:
+        ent = create_contour_or_compound_from_d(
+            _next_id("op"), p.d, "outer_perimeter",
+            fill=p.fill, fill_rule=p.fill_rule, stroke=p.stroke, dashed=p.dashed, is_typography=p.is_typography,
+        )
+        if ent is not None:
+            base_primitives.append(enrich_primitive_metadata(ent, scale_mm))
+    for c in pocket_circles:
+        base_primitives.append(
+            enrich_primitive_metadata(
+                create_circle_entity(
+                    _next_id("hc"), c.cx, c.cy, c.r, "inner_pockets",
+                    fill=c.fill, stroke=c.stroke, dashed=c.dashed, is_typography=c.is_typography,
+                ),
+                scale_mm,
+            )
+        )
+    for p in pocket_paths:
+        ent = create_contour_or_compound_from_d(
+            _next_id("hp"), p.d, "inner_pockets",
+            fill=p.fill, fill_rule=p.fill_rule, stroke=p.stroke, dashed=p.dashed, is_typography=p.is_typography,
+        )
+        if ent is not None:
+            base_primitives.append(enrich_primitive_metadata(ent, scale_mm))
+    for p in centerline_paths:
+        ent = create_contour_or_compound_from_d(
+            _next_id("cl"), p.d, "centerlines_score",
+            fill=p.fill, fill_rule=p.fill_rule, stroke=p.stroke, dashed=p.dashed, is_typography=p.is_typography,
+        )
+        if ent is not None:
+            base_primitives.append(enrich_primitive_metadata(ent, scale_mm))
+
+    tile_repeat_applied = False
+    doc_entities: list[GeometryEntity] = list(base_primitives)
+    if tile_repeat is not None and tile_repeat.enabled and resolved_mode != "contour_logo":
+        doc_entities, tile_repeat_applied = apply_tile_repeat_to_entities(
+            enabled=tile_repeat.enabled,
+            cols=tile_repeat.cols,
+            rows=tile_repeat.rows,
+            source_unit=tile_repeat.source_unit,
+            mirror_alternate=tile_repeat.mirror_alternate,
+            weld_tolerance_mm=tile_repeat.weld_tolerance_mm,
+            width_mm=doc_width_mm,
+            height_mm=doc_height_mm,
+            decimals=decimals,
+            entities=base_primitives,
+        )
+
+    document = build_vector_document(
+        width_mm=doc_width_mm,
+        height_mm=doc_height_mm,
+        decimals=decimals,
+        solid_contour=solid_contour,
+        entities=doc_entities,
+        metadata=VectorDocumentMetadata(
+            resolved_mode=resolved_mode,
+            is_line_art=bool(line_art_info["is_line_art"]),
+            hollow_text_detected=hollow_text_detected,
+            estimated_stroke_width_mm=float(line_art_info["estimated_stroke_width_mm"]),
+            symmetry_mode=symmetry_mode,
+            tile_repeat_applied=tile_repeat_applied,
+            auto_grid_detected=auto_grid_detected,
+        ),
+    )
+
+    if tile_repeat_applied:
+        val_outer_circles: list[CncCircle] = []
+        val_outer_paths: list[CncPath] = []
+        val_pocket_circles: list[CncCircle] = []
+        val_pocket_paths: list[CncPath] = []
+        for prim in resolve_world_primitives(document):
+            is_outer_l = prim.layer in ("outer_perimeter", "outer_profile")
+            is_inner_l = prim.layer in ("inner_pockets", "holes")
+            if not (is_outer_l or is_inner_l):
+                continue
+            if isinstance(prim, CircleEntity):
+                c_obj = CncCircle(
+                    cx=prim.cx,
+                    cy=prim.cy,
+                    r=prim.r,
+                    layer="outer_perimeter" if is_outer_l else "inner_pockets",
+                    dashed=prim.manufacturing.dashed,
+                    fill=prim.manufacturing.fill,
+                    stroke=prim.manufacturing.stroke,
+                    is_typography=prim.semantic.is_typography,
+                )
+                (val_outer_circles if is_outer_l else val_pocket_circles).append(c_obj)
+            elif isinstance(prim, ContourEntity):
+                d_str = contour_segments_to_svg_d(prim.segments, prim.closed, decimals)
+                if d_str:
+                    p_obj = CncPath(
+                        d=d_str,
+                        layer="outer_perimeter" if is_outer_l else "inner_pockets",
+                        fill=prim.manufacturing.fill,
+                        stroke=prim.manufacturing.stroke,
+                        dashed=prim.manufacturing.dashed,
+                        is_typography=prim.semantic.is_typography,
+                    )
+                    (val_outer_paths if is_outer_l else val_pocket_paths).append(p_obj)
+        doc_counts = count_document_primitives(document)
+        outer_count = doc_counts["outer_count"]
+        hole_count = doc_counts["hole_count"]
+        feature_count = doc_counts["feature_count"]
+        line_count = doc_counts["line_count"]
+        arc_count = doc_counts["arc_count"]
+        bezier_count = doc_counts["bezier_count"]
+        circle_count = doc_counts["circle_count"]
+    else:
+        val_outer_circles = outer_circles
+        val_outer_paths = outer_paths
+        val_pocket_circles = pocket_circles
+        val_pocket_paths = pocket_paths
+        outer_count = len(outer_circles) + len(outer_paths)
+        hole_count = embedded_hole_count if resolved_mode == "contour_logo" else (len(pocket_circles) + len(pocket_paths))
+        feature_count = len(centerline_paths)
+        circle_count = len(outer_circles) + len(pocket_circles)
+
+    validation = validate_cam_manufacturability(
+        val_outer_circles,
+        val_outer_paths,
+        val_pocket_circles,
+        val_pocket_paths,
+        kerf_mm=kerf_mm,
+        min_bridge_mm=min_bridge_mm,
+        min_hole_mm=min_hole_mm,
+    )
+
+    svg_xml = serialize_vector_document_to_svg(document)
 
     centerline_svg: str | None = None
     contour_svg: str | None = None
+    centerline_document: VectorDocument | None = None
+    contour_document: VectorDocument | None = None
     dual_view_payload: dict[str, Any] | None = None
     if _generate_dual and line_art_info["is_line_art"] and resolved_mode != "contour_logo":
         if resolved_mode == "cad_centerline":
             centerline_svg = svg_xml
+            centerline_document = document
             alt_mode: ResolvedMode = (
                 "organic_curve"
                 if _has_organic_curvature_dominance(preprocessed.binary_mask, preprocessed.ink_field, preprocessed.iso_level)
@@ -6663,8 +6685,10 @@ def vectorize_cnc(
                 _generate_dual=False,
             )
             contour_svg = contour_res.svg
+            contour_document = contour_res.document
         else:
             contour_svg = svg_xml
+            contour_document = document
             cl_res = vectorize_cnc(
                 source=source,
                 target_width_mm=target_width_mm,
@@ -6684,6 +6708,7 @@ def vectorize_cnc(
                 _generate_dual=False,
             )
             centerline_svg = cl_res.svg
+            centerline_document = cl_res.document
         dual_view_payload = {
             "available": True,
             "default_view": "centerline" if resolved_mode == "cad_centerline" else "contour",
@@ -6693,8 +6718,8 @@ def vectorize_cnc(
 
     return CncVectorResult(
         svg=svg_xml,
-        width_mm=float(w_str),
-        height_mm=float(h_str),
+        width_mm=doc_width_mm,
+        height_mm=doc_height_mm,
         pixel_width=preprocessed.width,
         pixel_height=preprocessed.height,
         original_width=preprocessed.original_width,
@@ -6706,7 +6731,7 @@ def vectorize_cnc(
         hole_count=hole_count,
         feature_count=feature_count,
         line_count=line_count,
-        circle_count=len(outer_circles) + len(pocket_circles),
+        circle_count=circle_count,
         arc_count=arc_count,
         bezier_count=bezier_count,
         deduped_segments=deduped_segments,
@@ -6723,4 +6748,7 @@ def vectorize_cnc(
         centerline_svg=centerline_svg,
         contour_svg=contour_svg,
         dual_view=dual_view_payload,
+        document=document,
+        centerline_document=centerline_document,
+        contour_document=contour_document,
     )
