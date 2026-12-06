@@ -6,7 +6,6 @@ import {
   resolveExportViewPayload,
 } from '../engine/exportViews';
 import { CncVectorResult, DualViewMode, DualViewPayload, EngineMode, RasterBuffer } from '../engine/types';
-import { importSvgToVectorDocument } from '../engine/vectorDocument';
 import { vectorizeCncRaster } from '../engine/vectorizer';
 import { PackageResponse, VectorEngineSettings, VectorTelemetry } from '../types';
 
@@ -85,27 +84,8 @@ export const BROWSER_VECTOR_ENGINE = new VectorForgeBrowserAdapter();
 function toSyntheticVectorResult(pkg: PackageResponse): CncVectorResult {
   const resolvedMode =
     (pkg.vector_telemetry.resolved_mode as CncVectorResult['resolvedMode']) || 'cad_centerline';
-  // Parse external SVG payload once at the boundary so downstream layer filtering & DXF export stay canonical.
-  const document = pkg.svg_content ? importSvgToVectorDocument(pkg.svg_content) : undefined;
-  const centerlineSvg = pkg.dual_view?.centerlineSvg ?? pkg.centerline_svg;
-  const contourSvg = pkg.dual_view?.contourSvg ?? pkg.contour_svg;
-  const centerlineDocument =
-    pkg.dual_view?.centerlineDocument ??
-    (centerlineSvg ? importSvgToVectorDocument(centerlineSvg) : null);
-  const contourDocument =
-    pkg.dual_view?.contourDocument ??
-    (contourSvg ? importSvgToVectorDocument(contourSvg) : null);
-  const dualView = pkg.dual_view
-    ? {
-        ...pkg.dual_view,
-        centerlineDocument,
-        contourDocument,
-      }
-    : null;
-
   return {
     svg: pkg.svg_content,
-    document,
     widthMm: pkg.vector_telemetry.width_mm,
     heightMm: pkg.vector_telemetry.height_mm,
     pixelWidth: 0,
@@ -165,9 +145,7 @@ function toSyntheticVectorResult(pkg: PackageResponse): CncVectorResult {
     estimatedStrokeWidthMm: 0,
     centerlineSvg: pkg.centerline_svg,
     contourSvg: pkg.contour_svg,
-    centerlineDocument,
-    contourDocument,
-    dualView,
+    dualView: pkg.dual_view,
   };
 }
 

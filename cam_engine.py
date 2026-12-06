@@ -21,29 +21,6 @@ from presets.sheet_materials import (
     PostProcessorId,
     resolve_cam_preset,
 )
-from vector_document import (
-    CircleEntity,
-    CircularArcEntity,
-    CircularArcSegment,
-    CompoundPathEntity,
-    ContourEntity,
-    ContourSegment,
-    CubicBezierEntity,
-    CubicBezierSegment,
-    EllipseEntity,
-    GlyphEntity,
-    LineEntity,
-    LineSegment,
-    QuadraticBezierEntity,
-    QuadraticBezierSegment,
-    VectorDocument,
-    get_circular_arc_sweep_rad,
-    import_svg_to_vector_document,
-    resolve_world_primitives,
-    sample_contour_to_points,
-    sample_cubic_bezier_points,
-    sample_quadratic_bezier_points,
-)
 
 SVG_NS = "http://www.w3.org/2000/svg"
 Point = tuple[float, float]
@@ -57,7 +34,6 @@ class ParsedShape:
     is_closed: bool
     is_circle: bool
     pts: list[Point]
-    nominal_segments: list[ContourSegment] | None = None
     cx: float = 0.0
     cy: float = 0.0
     r: float = 0.0
@@ -824,209 +800,8 @@ def _generate_gcode(
     return "\n".join(lines)
 
 
-def _contour_segments_to_toolpath_segments(segments: list[ContourSegment]) -> list[ToolpathSegment]:
-    out: list[ToolpathSegment] = []
-    for seg in segments:
-        if isinstance(seg, LineSegment):
-            length = math.hypot(seg.to_pt[0] - seg.from_pt[0], seg.to_pt[1] - seg.from_pt[1])
-            if length > 1e-6:
-                out.append(
-                    ToolpathSegment(
-                        kind="cut",
-                        x1=seg.from_pt[0],
-                        y1=seg.from_pt[1],
-                        x2=seg.to_pt[0],
-                        y2=seg.to_pt[1],
-                        length_mm=length,
-                    )
-                )
-        elif isinstance(seg, CircularArcSegment):
-            sweep_rad = abs(get_circular_arc_sweep_rad(seg))
-            out.append(
-                ToolpathSegment(
-                    kind="arc",
-                    x1=seg.from_pt[0],
-                    y1=seg.from_pt[1],
-                    x2=seg.to_pt[0],
-                    y2=seg.to_pt[1],
-                    cx=seg.cx,
-                    cy=seg.cy,
-                    cw=bool(seg.sweep),
-                    length_mm=max(1e-4, sweep_rad * seg.r),
-                )
-            )
-        elif isinstance(seg, QuadraticBezierSegment):
-            pts = [seg.from_pt, *sample_quadratic_bezier_points(seg, 12)]
-            for k in range(len(pts) - 1):
-                length = math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
-                if length > 1e-6:
-                    out.append(
-                        ToolpathSegment(
-                            kind="cut",
-                            x1=pts[k][0],
-                            y1=pts[k][1],
-                            x2=pts[k + 1][0],
-                            y2=pts[k + 1][1],
-                            length_mm=length,
-                        )
-                    )
-        else:
-            pts = [seg.from_pt, *sample_cubic_bezier_points(seg, 14)]
-            for k in range(len(pts) - 1):
-                length = math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
-                if length > 1e-6:
-                    out.append(
-                        ToolpathSegment(
-                            kind="cut",
-                            x1=pts[k][0],
-                            y1=pts[k][1],
-                            x2=pts[k + 1][0],
-                            y2=pts[k + 1][1],
-                            length_mm=length,
-                        )
-                    )
-    return out
-
-
-def _extract_shapes_from_document(doc: VectorDocument) -> list[ParsedShape]:
-    shapes: list[ParsedShape] = []
-    idx_counter = 0
-
-    def push_contour(contour: ContourEntity, layer: PassKind) -> None:
-        nonlocal idx_counter
-        pts = _dedupe_consecutive(sample_contour_to_points(contour, 14))
-        if (contour.closed and len(pts) >= 3) or (not contour.closed and len(pts) >= 2):
-            idx_counter += 1
-            shapes.append(
-                ParsedShape(
-                    id=f"shape-{idx_counter}",
-                    layer=layer,
-                    is_closed=contour.closed,
-                    is_circle=False,
-                    pts=pts,
-                    nominal_segments=list(contour.segments),
-                    area_mm2=_poly_area(pts) if contour.closed else 0.0,
-                )
-            )
-
-    for ent in resolve_world_primitives(doc):
-        layer = _map_group_layer(ent.layer)
-        if isinstance(ent, CircleEntity):
-            if ent.r <= 0:
-                continue
-            idx_counter += 1
-            shapes.append(
-                ParsedShape(
-                    id=f"shape-{idx_counter}",
-                    layer=layer,
-                    is_closed=True,
-                    is_circle=True,
-                    pts=_circle_to_poly(ent.cx, ent.cy, ent.r, segments=36),
-                    cx=ent.cx,
-                    cy=ent.cy,
-                    r=ent.r,
-                    area_mm2=math.pi * ent.r * ent.r,
-                )
-            )
-        elif isinstance(ent, EllipseEntity):
-            if ent.rx <= 0 or ent.ry <= 0:
-                continue
-            pts = []
-            for step in range(36):
-                ang = (step / 36.0) * math.pi * 2.0
-                lx, ly = ent.rx * math.cos(ang), ent.ry * math.sin(ang)
-                wx = ent.cx + lx * math.cos(ent.rotation_rad) - ly * math.sin(ent.rotation_rad)
-                wy = ent.cy + lx * math.sin(ent.rotation_rad) + ly * math.cos(ent.rotation_rad)
-                pts.append((wx, wy))
-            idx_counter += 1
-            shapes.append(
-                ParsedShape(
-                    id=f"shape-{idx_counter}",
-                    layer=layer,
-                    is_closed=True,
-                    is_circle=False,
-                    pts=pts,
-                    area_mm2=_poly_area(pts),
-                )
-            )
-        elif isinstance(ent, LineEntity):
-            idx_counter += 1
-            shapes.append(
-                ParsedShape(
-                    id=f"shape-{idx_counter}",
-                    layer=layer,
-                    is_closed=False,
-                    is_circle=False,
-                    pts=[ent.from_pt, ent.to_pt],
-                    nominal_segments=[LineSegment(ent.from_pt, ent.to_pt)],
-                    area_mm2=0.0,
-                )
-            )
-        elif isinstance(ent, CircularArcEntity):
-            seg = CircularArcSegment(
-                ent.from_pt, ent.to_pt, ent.cx, ent.cy, ent.r,
-                ent.large_arc, ent.sweep, ent.start_angle_rad, ent.end_angle_rad,
-            )
-            pts = sample_contour_to_points(
-                ContourEntity(
-                    id=ent.id, layer=ent.layer, closed=False, segments=[seg], manufacturing=ent.manufacturing
-                ),
-                14,
-            )
-            if len(pts) >= 2:
-                idx_counter += 1
-                shapes.append(
-                    ParsedShape(
-                        id=f"shape-{idx_counter}",
-                        layer=layer,
-                        is_closed=False,
-                        is_circle=False,
-                        pts=pts,
-                        nominal_segments=[seg],
-                        area_mm2=0.0,
-                    )
-                )
-        elif isinstance(ent, QuadraticBezierEntity):
-            seg_q = QuadraticBezierSegment(ent.from_pt, ent.cp, ent.to_pt)
-            pts = [ent.from_pt, *sample_quadratic_bezier_points(seg_q, 14)]
-            idx_counter += 1
-            shapes.append(
-                ParsedShape(
-                    id=f"shape-{idx_counter}",
-                    layer=layer,
-                    is_closed=False,
-                    is_circle=False,
-                    pts=pts,
-                    nominal_segments=[seg_q],
-                    area_mm2=0.0,
-                )
-            )
-        elif isinstance(ent, CubicBezierEntity):
-            seg_c = CubicBezierSegment(ent.from_pt, ent.cp1, ent.cp2, ent.to_pt)
-            pts = [ent.from_pt, *sample_cubic_bezier_points(seg_c, 14)]
-            idx_counter += 1
-            shapes.append(
-                ParsedShape(
-                    id=f"shape-{idx_counter}",
-                    layer=layer,
-                    is_closed=False,
-                    is_circle=False,
-                    pts=pts,
-                    nominal_segments=[seg_c],
-                    area_mm2=0.0,
-                )
-            )
-        elif isinstance(ent, ContourEntity):
-            push_contour(ent, layer)
-        else:
-            for sp in ent.subpaths:
-                push_contour(sp, layer)
-
-    return shapes
-
-
 def plan_sheet_cam(
-    svg_or_doc: str | VectorDocument,
+    svg_xml: str,
     *,
     material_id: str = "mild_steel",
     thickness_mm: float = 2.0,
@@ -1042,7 +817,7 @@ def plan_sheet_cam(
     sheet_width_mm: float = 1250.0,
     sheet_height_mm: float = 2500.0,
 ) -> CamPlanResult:
-    """Run complete deterministic 2D Sheet CAM toolpath planning & G-Code generation on a VectorDocument or SVG."""
+    """Run complete deterministic 2D Sheet CAM toolpath planning & G-Code generation on a VectorForge SVG."""
     preset = resolve_cam_preset(
         material_id=material_id,  # type: ignore[arg-type]
         thickness_mm=thickness_mm,
@@ -1055,10 +830,49 @@ def plan_sheet_cam(
     eff_lead_len = float(lead_in_length_mm) if lead_in_length_mm is not None and lead_in_length_mm >= 0 else preset.lead_in_length_mm
     eff_post: PostProcessorId = post_processor or preset.post_processor
 
-    doc = svg_or_doc if isinstance(svg_or_doc, VectorDocument) else import_svg_to_vector_document(svg_or_doc)
-    width_mm = doc.width_mm
-    height_mm = doc.height_mm
-    shapes = _extract_shapes_from_document(doc)
+    root = ET.fromstring(svg_xml)
+    vb = (root.attrib.get("viewBox") or "0 0 100 100").split()
+    width_mm = float(vb[2]) if len(vb) >= 4 else 100.0
+    height_mm = float(vb[3]) if len(vb) >= 4 else 100.0
+
+    shapes: list[ParsedShape] = []
+    idx_counter = 0
+    for grp in root.findall(f"{{{SVG_NS}}}g"):
+        layer = _map_group_layer(grp.attrib.get("id", ""))
+        for circ in grp.findall(f"{{{SVG_NS}}}circle"):
+            cx = float(circ.attrib["cx"])
+            cy = float(circ.attrib["cy"])
+            r = float(circ.attrib["r"])
+            if r <= 0:
+                continue
+            idx_counter += 1
+            shapes.append(
+                ParsedShape(
+                    id=f"shape-{idx_counter}",
+                    layer=layer,
+                    is_closed=True,
+                    is_circle=True,
+                    pts=_circle_to_poly(cx, cy, r, segments=36),
+                    cx=cx,
+                    cy=cy,
+                    r=r,
+                    area_mm2=math.pi * r * r,
+                )
+            )
+        for p_el in grp.findall(f"{{{SVG_NS}}}path"):
+            d_str = p_el.attrib.get("d", "")
+            for pts, is_closed in _parse_path_subpaths(d_str):
+                idx_counter += 1
+                shapes.append(
+                    ParsedShape(
+                        id=f"shape-{idx_counter}",
+                        layer=layer,
+                        is_closed=is_closed,
+                        is_circle=False,
+                        pts=pts,
+                        area_mm2=_poly_area(pts) if is_closed else 0.0,
+                    )
+                )
 
     # Compute nesting depth among inner pockets (innermost-to-outermost)
     inner_shapes = [s for s in shapes if s.layer == "inner_pockets"]
@@ -1103,21 +917,17 @@ def plan_sheet_cam(
         _record_segments(s.pts, s.is_closed)
 
         if s.layer == "centerlines_score":
-            segs = (
-                _contour_segments_to_toolpath_segments(s.nominal_segments)
-                if s.nominal_segments
-                else [
-                    ToolpathSegment(
-                        kind="cut",
-                        x1=s.pts[i][0],
-                        y1=s.pts[i][1],
-                        x2=s.pts[(i + 1) % len(s.pts)][0],
-                        y2=s.pts[(i + 1) % len(s.pts)][1],
-                        length_mm=math.hypot(s.pts[(i + 1) % len(s.pts)][0] - s.pts[i][0], s.pts[(i + 1) % len(s.pts)][1] - s.pts[i][1]),
-                    )
-                    for i in range(len(s.pts) if s.is_closed else len(s.pts) - 1)
-                ]
-            )
+            segs = [
+                ToolpathSegment(
+                    kind="cut",
+                    x1=s.pts[i][0],
+                    y1=s.pts[i][1],
+                    x2=s.pts[(i + 1) % len(s.pts)][0],
+                    y2=s.pts[(i + 1) % len(s.pts)][1],
+                    length_mm=math.hypot(s.pts[(i + 1) % len(s.pts)][0] - s.pts[i][0], s.pts[(i + 1) % len(s.pts)][1] - s.pts[i][1]),
+                )
+                for i in range(len(s.pts) if s.is_closed else len(s.pts) - 1)
+            ]
             clen = sum(sg.length_mm for sg in segs)
             score_ops.append(
                 CamOperation(
@@ -1290,100 +1100,29 @@ def plan_sheet_cam(
                 )
                 continue
 
-            preserve_exact_arcs = (
-                eff_kerf <= 1e-6
-                and not (is_outer and tabs_enabled)
-                and bool(s.nominal_segments)
-                and any(isinstance(seg, CircularArcSegment) for seg in (s.nominal_segments or []))
+            reordered, pierce, entry, exit_pt, lead_in_segs, lead_out_segs = _pick_scrap_pierce_and_leads(
+                kerf_poly,
+                is_outer=is_outer,
+                lead_type=eff_lead_type,
+                lead_len_mm=eff_lead_len,
+                lead_out_mm=preset.lead_out_length_mm,
+                overcut_mm=preset.overcut_mm,
             )
-            if preserve_exact_arcs and s.nominal_segments:
-                first_seg = s.nominal_segments[0]
-                entry = first_seg.from_pt
-                last_seg = s.nominal_segments[-1]
-                exit_anchor = entry if s.is_closed else last_seg.to_pt
-                cut_segs = _contour_segments_to_toolpath_segments(s.nominal_segments)
-                tabs_applied = 0
-
-                if isinstance(first_seg, LineSegment):
-                    dx = first_seg.to_pt[0] - first_seg.from_pt[0]
-                    dy = first_seg.to_pt[1] - first_seg.from_pt[1]
-                elif isinstance(first_seg, CircularArcSegment):
-                    rx0 = first_seg.from_pt[0] - first_seg.cx
-                    ry0 = first_seg.from_pt[1] - first_seg.cy
-                    sdir = 1.0 if first_seg.sweep else -1.0
-                    dx = -sdir * ry0
-                    dy = sdir * rx0
-                elif isinstance(first_seg, QuadraticBezierSegment):
-                    dx = first_seg.cp[0] - first_seg.from_pt[0]
-                    dy = first_seg.cp[1] - first_seg.from_pt[1]
-                else:
-                    dx = first_seg.cp1[0] - first_seg.from_pt[0]
-                    dy = first_seg.cp1[1] - first_seg.from_pt[1]
-                tlen = math.hypot(dx, dy) or 1.0
-                tx, ty = dx / tlen, dy / tlen
-                cand1 = (-ty, tx)
-                probe = (entry[0] + cand1[0] * 1e-3, entry[1] + cand1[1] * 1e-3)
-                cand1_inside = _point_in_polygon(probe, kerf_poly)
-                want_inside = not is_outer
-                nx, ny = cand1 if cand1_inside == want_inside else (ty, -tx)
-                eff_lead = max(0.35, min(eff_lead_len, 1.5))
-                pierce = (
-                    entry[0] + nx * eff_lead * 0.75 - tx * eff_lead * 0.5,
-                    entry[1] + ny * eff_lead * 0.75 - ty * eff_lead * 0.5,
-                )
-                lead_in_segs = [
-                    ToolpathSegment(
-                        kind="lead_in",
-                        x1=pierce[0],
-                        y1=pierce[1],
-                        x2=entry[0],
-                        y2=entry[1],
-                        length_mm=math.hypot(entry[0] - pierce[0], entry[1] - pierce[1]),
-                    )
-                ]
-                eff_out = min(preset.lead_out_length_mm, eff_lead * 0.7)
-                if eff_out > 0.1:
-                    exit_pt = (
-                        exit_anchor[0] + nx * eff_out + tx * eff_out * 0.35,
-                        exit_anchor[1] + ny * eff_out + ty * eff_out * 0.35,
-                    )
-                    lead_out_segs = [
-                        ToolpathSegment(
-                            kind="lead_out",
-                            x1=exit_anchor[0],
-                            y1=exit_anchor[1],
-                            x2=exit_pt[0],
-                            y2=exit_pt[1],
-                            length_mm=math.hypot(exit_pt[0] - exit_anchor[0], exit_pt[1] - exit_anchor[1]),
-                        )
-                    ]
-                else:
-                    exit_pt = exit_anchor
-                    lead_out_segs = []
+            tabs_applied = 0
+            if is_outer and tabs_enabled:
+                cut_segs, tabs_applied = _apply_micro_joint_tabs(reordered, tab_width_mm=max(0.4, tab_width_mm))
             else:
-                reordered, pierce, entry, exit_pt, lead_in_segs, lead_out_segs = _pick_scrap_pierce_and_leads(
-                    kerf_poly,
-                    is_outer=is_outer,
-                    lead_type=eff_lead_type,
-                    lead_len_mm=eff_lead_len,
-                    lead_out_mm=preset.lead_out_length_mm,
-                    overcut_mm=preset.overcut_mm,
-                )
-                tabs_applied = 0
-                if is_outer and tabs_enabled:
-                    cut_segs, tabs_applied = _apply_micro_joint_tabs(reordered, tab_width_mm=max(0.4, tab_width_mm))
-                else:
-                    cut_segs = [
-                        ToolpathSegment(
-                            kind="cut",
-                            x1=reordered[k][0],
-                            y1=reordered[k][1],
-                            x2=reordered[k + 1][0],
-                            y2=reordered[k + 1][1],
-                            length_mm=math.hypot(reordered[k + 1][0] - reordered[k][0], reordered[k + 1][1] - reordered[k][1]),
-                        )
-                        for k in range(len(reordered) - 1)
-                    ]
+                cut_segs = [
+                    ToolpathSegment(
+                        kind="cut",
+                        x1=reordered[k][0],
+                        y1=reordered[k][1],
+                        x2=reordered[k + 1][0],
+                        y2=reordered[k + 1][1],
+                        length_mm=math.hypot(reordered[k + 1][0] - reordered[k][0], reordered[k + 1][1] - reordered[k][1]),
+                    )
+                    for k in range(len(reordered) - 1)
+                ]
 
             clen = sum(sg.length_mm for sg in (*lead_in_segs, *cut_segs, *lead_out_segs) if sg.kind != "rapid")
             op = CamOperation(

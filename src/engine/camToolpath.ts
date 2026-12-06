@@ -1,3 +1,4 @@
+import ClipperLib from 'clipper-lib';
 import {
   CamPresetOverride,
   generateGcodeFromPlan,
@@ -11,6 +12,9 @@ import {
   SheetMaterialId,
 } from './sheetMaterials';
 import { Point } from './types';
+
+const Clipper =
+  (ClipperLib as unknown as { default?: typeof ClipperLib }).default ?? ClipperLib;
 import {
   CircularArcSegment,
   CompoundPathEntity,
@@ -134,6 +138,13 @@ export interface SheetCamPlan {
   gcode: string;
 }
 
+interface ShapeBbox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
 interface ParsedShape {
   id: string;
   layer: CamPassLayer;
@@ -145,7 +156,28 @@ interface ParsedShape {
   r: number;
   nestingDepth: number;
   areaMm2: number;
+  bbox: ShapeBbox;
   nominalSegments?: ContourSegment[];
+}
+
+function computePointsBbox(pts: Point[]): ShapeBbox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+}
+
+function aabbGapDist(a: ShapeBbox, b: ShapeBbox): number {
+  const dx = Math.max(0, a.minX - b.maxX, b.minX - a.maxX);
+  const dy = Math.max(0, a.minY - b.maxY, b.minY - a.maxY);
+  return Math.hypot(dx, dy);
 }
 
 function signedArea(pts: Point[]): number {
@@ -315,6 +347,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
         r: 0,
         nestingDepth: 0,
         areaMm2: ent.closed ? polyArea(pts) : 0,
+        bbox: computePointsBbox(pts),
         nominalSegments: ent.segments,
       });
     }
@@ -336,23 +369,31 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
           r: ent.r,
           nestingDepth: 0,
           areaMm2: Math.PI * ent.r * ent.r,
+          bbox: {
+            minX: ent.cx - ent.r,
+            minY: ent.cy - ent.r,
+            maxX: ent.cx + ent.r,
+            maxY: ent.cy + ent.r,
+          },
         });
       }
     } else if (ent.kind === 'line') {
       const len = Math.hypot(ent.to.x - ent.from.x, ent.to.y - ent.from.y);
       if (len >= 1e-4) {
         shapeSeq++;
+        const pts = [ent.from, ent.to];
         shapes.push({
           id: `shape-${shapeSeq}`,
           layer,
           isClosed: false,
           isCircle: false,
-          pts: [ent.from, ent.to],
+          pts,
           cx: 0,
           cy: 0,
           r: 0,
           nestingDepth: 0,
           areaMm2: 0,
+          bbox: computePointsBbox(pts),
           nominalSegments: [{ kind: 'line', from: ent.from, to: ent.to }],
         });
       }
@@ -383,6 +424,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
           r: ent.r,
           nestingDepth: 0,
           areaMm2: 0,
+          bbox: computePointsBbox(pts),
           nominalSegments: [seg],
         });
       }
@@ -407,6 +449,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
           r: 0,
           nestingDepth: 0,
           areaMm2: 0,
+          bbox: computePointsBbox(pts),
           nominalSegments: [{ kind: 'quadratic_bezier', from: ent.from, cp: ent.cp, to: ent.to }],
         });
       }
@@ -431,6 +474,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
           r: 0,
           nestingDepth: 0,
           areaMm2: 0,
+          bbox: computePointsBbox(pts),
           nominalSegments: [
             { kind: 'cubic_bezier', from: ent.from, cp1: ent.cp1, cp2: ent.cp2, to: ent.to },
           ],
@@ -461,6 +505,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
         r: (ent.rx + ent.ry) * 0.5,
         nestingDepth: 0,
         areaMm2: Math.PI * ent.rx * ent.ry,
+        bbox: computePointsBbox(pts),
       });
     } else if (ent.kind === 'contour') {
       pushContour(ent, layer);
@@ -487,105 +532,67 @@ export function offsetPolygonMm(pts: Point[], deltaMm: number): Point[] | null {
   const clean = dedupeConsecutive(pts);
   if (clean.length < 3 || Math.abs(deltaMm) < 1e-6) return clean;
 
-  const n = clean.length;
   const sArea = signedArea(clean);
   if (Math.abs(sArea) < 1e-9) return null;
 
-  const p0 = clean[0];
-  const p1 = clean[1];
-  const ex = p1.x - p0.x;
-  const ey = p1.y - p0.y;
-  const elen = Math.hypot(ex, ey) || 1;
-  const nx0 = -ey / elen;
-  const ny0 = ex / elen;
-  const probe: Point = {
-    x: (p0.x + p1.x) * 0.5 + nx0 * 1e-3,
-    y: (p0.y + p1.y) * 0.5 + ny0 * 1e-3,
-  };
-  const leftIsInside = pointInPolygon(probe, clean);
-  const inwardSign = leftIsInside ? 1 : -1;
-  const desiredSign = deltaMm > 0 ? -inwardSign : inwardSign;
-  const mag = Math.abs(deltaMm);
+  const CLIPPER_SCALE = 1000;
+  let path = clean.map((p) => ({
+    X: Math.round(p.x * CLIPPER_SCALE),
+    Y: Math.round(p.y * CLIPPER_SCALE),
+  }));
 
-  const edgeNormals: Point[] = [];
-  for (let i = 0; i < n; i++) {
-    const a = clean[i];
-    const b = clean[(i + 1) % n];
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const l = Math.hypot(dx, dy) || 1;
-    edgeNormals.push({ x: (-dy / l) * desiredSign, y: (dx / l) * desiredSign });
+  const cleanedInt = Clipper.Clipper.CleanPolygon(path, 0.5);
+  if (cleanedInt && cleanedInt.length >= 3) {
+    path = cleanedInt;
   }
 
-  const miterLimit = 2.5;
-  const out: Point[] = [];
-  for (let i = 0; i < n; i++) {
-    const n1 = edgeNormals[(i - 1 + n) % n];
-    const n2 = edgeNormals[i];
-    let bx = n1.x + n2.x;
-    let by = n1.y + n2.y;
-    const blen = Math.hypot(bx, by);
-    if (blen < 1e-5) {
-      out.push({ x: clean[i].x + n2.x * mag, y: clean[i].y + n2.y * mag });
-      continue;
-    }
-    bx /= blen;
-    by /= blen;
-    const denom = Math.max(0.25, n1.x * bx + n1.y * by);
-    const scale = Math.min(miterLimit, 1 / denom) * mag;
-    out.push({ x: clean[i].x + bx * scale, y: clean[i].y + by * scale });
+  let clipArea = Clipper.Clipper.Area(path);
+  if (Math.abs(clipArea) < 1) return null;
+  if (clipArea < 0) {
+    path = path.slice().reverse();
+    clipArea = -clipArea;
   }
 
-  const newArea = polyArea(out);
-  const oldArea = Math.abs(sArea);
-  if (deltaMm < 0 && (newArea < 1e-4 || newArea >= oldArea * 1.02)) {
+  const oldAreaMm2 = clipArea / (CLIPPER_SCALE * CLIPPER_SCALE);
+  const co = new Clipper.ClipperOffset(2.5, 0.04 * CLIPPER_SCALE);
+  co.AddPath(path, Clipper.JoinType.jtMiter, Clipper.EndType.etClosedPolygon);
+
+  const solution: Array<Array<{ X: number; Y: number }>> = [];
+  co.Execute(solution, deltaMm * CLIPPER_SCALE);
+  if (!solution || solution.length === 0) {
     return null;
   }
 
-  // Repair local miter bowties on tight concave segments by trimming self-intersecting spikes
-  let cleaned = dedupeConsecutive(out);
-  for (let pass = 0; pass < 3 && cleaned.length >= 4; pass++) {
-    let trimmed = false;
-    const m = cleaned.length;
-    for (let i = 0; i < m && !trimmed; i++) {
-      const a1 = cleaned[i];
-      const a2 = cleaned[(i + 1) % m];
-      for (let j = i + 2; j < m; j++) {
-        if (i === 0 && j === m - 1) continue;
-        const b1 = cleaned[j];
-        const b2 = cleaned[(j + 1) % m];
-        if (!segmentsIntersect(a1, a2, b1, b2)) continue;
-        // Compute intersection point and drop the smaller inverted loop
-        const dAx = a2.x - a1.x;
-        const dAy = a2.y - a1.y;
-        const dBx = b2.x - b1.x;
-        const dBy = b2.y - b1.y;
-        const det = dAx * dBy - dAy * dBx;
-        if (Math.abs(det) < 1e-9) continue;
-        const t = ((b1.x - a1.x) * dBy - (b1.y - a1.y) * dBx) / det;
-        const ix = a1.x + t * dAx;
-        const iy = a1.y + t * dAy;
-        const loopA = [
-          ...cleaned.slice(0, i + 1),
-          { x: ix, y: iy },
-          ...cleaned.slice(j + 1),
-        ];
-        const loopB = [{ x: ix, y: iy }, ...cleaned.slice(i + 1, j + 1)];
-        const keep = polyArea(loopA) >= polyArea(loopB) ? loopA : loopB;
-        if (keep.length >= 3) {
-          cleaned = dedupeConsecutive(keep);
-          trimmed = true;
-          break;
-        }
-      }
+  // Pick largest resulting loop if pinch splits polygon
+  let bestLoop = solution[0];
+  let bestAbsArea = Math.abs(Clipper.Clipper.Area(bestLoop));
+  for (let i = 1; i < solution.length; i++) {
+    const a = Math.abs(Clipper.Clipper.Area(solution[i]));
+    if (a > bestAbsArea) {
+      bestAbsArea = a;
+      bestLoop = solution[i];
     }
-    if (!trimmed) break;
   }
 
+  if (bestLoop.length < 3 || bestAbsArea < 1e-4 * CLIPPER_SCALE * CLIPPER_SCALE) {
+    return null;
+  }
+
+  const outPts: Point[] = bestLoop.map((pt) => ({
+    x: pt.X / CLIPPER_SCALE,
+    y: pt.Y / CLIPPER_SCALE,
+  }));
+  const cleaned = dedupeConsecutive(outPts);
   if (cleaned.length < 3) return null;
+
   const finalArea = polyArea(cleaned);
-  if (deltaMm < 0 && (finalArea < 1e-4 || finalArea >= oldArea * 1.02)) {
+  if (deltaMm < 0 && (finalArea < 1e-4 || finalArea >= oldAreaMm2 * 1.02)) {
     return null;
+  }
+
+  // Preserve original winding orientation sign
+  if ((sArea < 0 && signedArea(cleaned) > 0) || (sArea > 0 && signedArea(cleaned) < 0)) {
+    cleaned.reverse();
   }
   return cleaned;
 }
@@ -903,7 +910,7 @@ function nnTwoOptOrder(ops: CamOperation[], startPos: Point): CamOperation[] {
     cur = chosen.exitPt;
   }
 
-  if (ordered.length >= 4) {
+  if (ordered.length >= 4 && ordered.length <= 80) {
     const tourLen = (seq: CamOperation[]) => {
       let d = Math.hypot(seq[0].piercePt.x - startPos.x, seq[0].piercePt.y - startPos.y);
       for (let k = 0; k < seq.length - 1; k++) {
@@ -914,10 +921,13 @@ function nnTwoOptOrder(ops: CamOperation[], startPos: Point): CamOperation[] {
       }
       return d;
     };
+    const maxPasses = ordered.length <= 42 ? 12 : 2;
     let bestD = tourLen(ordered);
     let improved = true;
-    while (improved) {
+    let pass = 0;
+    while (improved && pass < maxPasses) {
       improved = false;
+      pass++;
       for (let i = 0; i < ordered.length - 1; i++) {
         for (let j = i + 2; j <= ordered.length; j++) {
           const cand = [
@@ -992,7 +1002,14 @@ export function planSheetCamToolpathFromDocument(
     if (s.pts.length > 0) {
       const probe = s.pts[0];
       s.nestingDepth = innerShapes.filter(
-        (other) => other !== s && other.areaMm2 > s.areaMm2 && pointInPolygon(probe, other.pts),
+        (other) =>
+          other !== s &&
+          other.areaMm2 > s.areaMm2 &&
+          probe.x >= other.bbox.minX &&
+          probe.x <= other.bbox.maxX &&
+          probe.y >= other.bbox.minY &&
+          probe.y <= other.bbox.maxY &&
+          pointInPolygon(probe, other.pts),
       ).length;
     }
   }
@@ -1218,101 +1235,32 @@ export function planSheetCamToolpathFromDocument(
         continue;
       }
 
-      const preserveExactArcs =
-        kerfMm <= 1e-6 &&
-        !(isOuter && tabsEnabled) &&
-        Boolean(s.nominalSegments && s.nominalSegments.some((sg) => sg.kind === 'circular_arc'));
+      const { reordered, pierce, entry, exit, leadInSegments, leadOutSegments } = pickScrapPierceAndLeads({
+        pts: kerfPoly,
+        isOuter,
+        leadType: leadInType,
+        leadLenMm: leadInLengthMm,
+        leadOutMm: leadOutLengthMm,
+        overcutMm: preset.overcutMm,
+      });
 
-      let reordered = kerfPoly;
-      let pierce: Point;
-      let entry: Point;
-      let exit: Point;
-      let leadInSegments: ToolpathSegment[];
-      let leadOutSegments: ToolpathSegment[];
       let cutSegments: ToolpathSegment[];
       let tabsApplied = 0;
-
-      if (preserveExactArcs && s.nominalSegments && s.nominalSegments.length > 0) {
-        const firstSeg = s.nominalSegments[0];
-        entry = { ...firstSeg.from };
-        const endPt = s.nominalSegments[s.nominalSegments.length - 1].to;
-        exit = s.isClosed ? { ...entry } : { ...endPt };
-        const dx = firstSeg.to.x - firstSeg.from.x;
-        const dy = firstSeg.to.y - firstSeg.from.y;
-        const segLen = Math.hypot(dx, dy) || 1;
-        let nx = -dy / segLen;
-        let ny = dx / segLen;
-        const probe = { x: entry.x + nx * 0.05, y: entry.y + ny * 0.05 };
-        const inside = s.isClosed ? pointInPolygon(probe, kerfPoly) : false;
-        if ((isOuter && inside) || (!isOuter && !inside)) {
-          nx = -nx;
-          ny = -ny;
-        }
-        const effLeadIn = s.isClosed ? Math.max(0, leadInLengthMm) : 0;
-        const effLeadOut = s.isClosed ? Math.max(0, leadOutLengthMm) : 0;
-        pierce =
-          effLeadIn > 1e-5
-            ? { x: entry.x + nx * effLeadIn, y: entry.y + ny * effLeadIn }
-            : { ...entry };
-        leadInSegments =
-          effLeadIn > 1e-5
-            ? [
-                {
-                  kind: 'lead_in',
-                  x1: pierce.x,
-                  y1: pierce.y,
-                  x2: entry.x,
-                  y2: entry.y,
-                  lengthMm: effLeadIn,
-                },
-              ]
-            : [];
-        leadOutSegments =
-          effLeadOut > 1e-5
-            ? [
-                {
-                  kind: 'lead_out',
-                  x1: exit.x,
-                  y1: exit.y,
-                  x2: exit.x + nx * effLeadOut,
-                  y2: exit.y + ny * effLeadOut,
-                  lengthMm: effLeadOut,
-                },
-              ]
-            : [];
-        cutSegments = contourSegmentsToToolpathSegments(s.nominalSegments);
+      if (isOuter && tabsEnabled) {
+        const tabbed = applyMicroJointTabs(reordered, tabWidthMm);
+        cutSegments = tabbed.segments;
+        tabsApplied = tabbed.applied;
       } else {
-        const leadPlan = pickScrapPierceAndLeads({
-          pts: kerfPoly,
-          isOuter,
-          leadType: leadInType,
-          leadLenMm: leadInLengthMm,
-          leadOutMm: leadOutLengthMm,
-          overcutMm: preset.overcutMm,
-        });
-        reordered = leadPlan.reordered;
-        pierce = leadPlan.pierce;
-        entry = leadPlan.entry;
-        exit = leadPlan.exit;
-        leadInSegments = leadPlan.leadInSegments;
-        leadOutSegments = leadPlan.leadOutSegments;
-
-        if (isOuter && tabsEnabled) {
-          const tabbed = applyMicroJointTabs(reordered, tabWidthMm);
-          cutSegments = tabbed.segments;
-          tabsApplied = tabbed.applied;
-        } else {
-          cutSegments = [];
-          for (let k = 0; k < reordered.length - 1; k++) {
-            cutSegments.push({
-              kind: 'cut',
-              x1: reordered[k].x,
-              y1: reordered[k].y,
-              x2: reordered[k + 1].x,
-              y2: reordered[k + 1].y,
-              lengthMm: Math.hypot(reordered[k + 1].x - reordered[k].x, reordered[k + 1].y - reordered[k].y),
-            });
-          }
+        cutSegments = [];
+        for (let k = 0; k < reordered.length - 1; k++) {
+          cutSegments.push({
+            kind: 'cut',
+            x1: reordered[k].x,
+            y1: reordered[k].y,
+            x2: reordered[k + 1].x,
+            y2: reordered[k + 1].y,
+            lengthMm: Math.hypot(reordered[k + 1].x - reordered[k].x, reordered[k + 1].y - reordered[k].y),
+          });
         }
       }
 
@@ -1384,13 +1332,14 @@ export function planSheetCamToolpathFromDocument(
     operations = [...orderedScore, ...orderedInner, ...orderedOuter];
   }
 
-  // Thin web / bridge check between distinct closed cut shapes
+  // Thin web / bridge check between distinct closed cut shapes (with O(1) AABB pre-culling)
   const cutShapes = shapes.filter((s) => s.layer !== 'centerlines_score' && s.isClosed && s.pts.length >= 3);
   let thinBridgeCount = 0;
   for (let i = 0; i < cutShapes.length; i++) {
+    const sa = cutShapes[i];
     for (let j = i + 1; j < cutShapes.length; j++) {
-      const sa = cutShapes[i];
       const sb = cutShapes[j];
+      if (aabbGapDist(sa.bbox, sb.bbox) >= minBridgeMm) continue;
       const bridge = minBridgeBetweenShapes(sa, sb);
       if (bridge.dist > 0.05 && bridge.dist < minBridgeMm) {
         thinBridgeCount++;

@@ -250,17 +250,24 @@ export function validateCamManufacturabilityFromDocument(params: {
 
   // Pinched bridge / web detector via spatial grid hashing over boundary samples in mm
   if (minBridgeMm > 0 && contours.length >= 2) {
+    const docSpanMm = Math.max(document.widthMm || 100, document.heightMm || 100);
     const cellSize = Math.max(0.4, minBridgeMm);
-    const stepMm = Math.max(0.25, Math.min(0.8, minBridgeMm * 0.3));
+    const stepMm = Math.max(0.25, Math.min(2.2, Math.max(minBridgeMm * 0.32, docSpanMm / 420)));
+    const maxSamplesBudget = 4500;
+    const maxStepsPerSeg = Math.max(4, Math.min(24, Math.floor(maxSamplesBudget / Math.max(1, contours.length * 4))));
     const samples: BoundarySample[] = [];
     const grid = new Map<string, number[]>();
 
     for (const c of contours) {
-      for (let i = 0; i < c.pts.length; i++) {
+      if (samples.length >= maxSamplesBudget) break;
+      const segCount = c.pts.length;
+      const ptStride = segCount > 80 ? Math.ceil(segCount / 80) : 1;
+      for (let i = 0; i < segCount; i += ptStride) {
+        if (samples.length >= maxSamplesBudget) break;
         const p0 = c.pts[i];
-        const p1 = c.pts[(i + 1) % c.pts.length];
+        const p1 = c.pts[(i + ptStride) % segCount];
         const segLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-        const steps = Math.max(1, Math.min(40, Math.ceil(segLen / stepMm)));
+        const steps = Math.max(1, Math.min(maxStepsPerSeg, Math.ceil(segLen / stepMm)));
         for (let s = 0; s < steps; s++) {
           const t = s / steps;
           const sx = p0.x + (p1.x - p0.x) * t;

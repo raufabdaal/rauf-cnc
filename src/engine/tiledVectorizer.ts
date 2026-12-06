@@ -505,8 +505,7 @@ export function vectorizeTiledNative(params: {
   let tileNoiseSum = 0;
   let lastPreprocessed: CncPreprocessResult = proxyResult.preprocessed;
 
-  for (let tileIdx = 0; tileIdx < tilesToRun.length; tileIdx++) {
-    const tile = tilesToRun[tileIdx];
+  for (const tile of tilesToRun) {
     const tileBuf = cropRasterBuffer(source, tile.x0, tile.y0, tile.w, tile.h);
     const tileWidthMm = tile.w * globalScaleMm;
     const dxMm = tile.x0 * globalScaleMm;
@@ -527,22 +526,8 @@ export function vectorizeTiledNative(params: {
     const tilePrimitives = resolveWorldPrimitives(tileDoc);
 
     for (const ent of tilePrimitives) {
-      const shiftedEnt = offsetPrimitiveEntity(ent, dxMm, dyMm);
-      const bounds = computePrimitiveBoundsMm(shiftedEnt);
-      const globalEnt = {
-        ...shiftedEnt,
-        sourceRegion: {
-          xPx: ent.sourceRegion ? tile.x0 + ent.sourceRegion.xPx : Math.max(0, Math.round(bounds.minX / Math.max(1e-6, globalScaleMm))),
-          yPx: ent.sourceRegion ? tile.y0 + ent.sourceRegion.yPx : Math.max(0, Math.round(bounds.minY / Math.max(1e-6, globalScaleMm))),
-          wPx: ent.sourceRegion ? ent.sourceRegion.wPx : Math.max(1, Math.round((bounds.maxX - bounds.minX) / Math.max(1e-6, globalScaleMm))),
-          hPx: ent.sourceRegion ? ent.sourceRegion.hPx : Math.max(1, Math.round((bounds.maxY - bounds.minY) / Math.max(1e-6, globalScaleMm))),
-          xMm: Number(bounds.minX.toFixed(3)),
-          yMm: Number(bounds.minY.toFixed(3)),
-          wMm: Number(Math.max(0, bounds.maxX - bounds.minX).toFixed(3)),
-          hMm: Number(Math.max(0, bounds.maxY - bounds.minY).toFixed(3)),
-          tileIndex: tileIdx,
-        },
-      };
+      const globalEnt = offsetPrimitiveEntity(ent, dxMm, dyMm);
+      const bounds = computePrimitiveBoundsMm(globalEnt);
 
       if (globalEnt.kind === 'circle') {
         if (touchesClippedTileBorderMm(bounds, tile, globalScaleMm, borderTolMm)) {
@@ -823,7 +808,6 @@ export function vectorizeTiledNative(params: {
       hollowTextDetected: proxyResult.hollowTextDetected,
       symmetryMode: options.symmetryMode ?? 'none',
       tileRepeatApplied: false,
-      filteredNoiseCount: tileNoiseSum,
       autoGridDetected: null,
     },
   });

@@ -35,7 +35,6 @@ import {
 } from './preprocessor.ts';
 import { SAMPLE_FIXTURES } from './samples.ts';
 import { extractAnchorNodesFromPathD } from './svgPostprocess.ts';
-import { vectorizeTiledNative } from './tiledVectorizer.ts';
 import { Point, RasterBuffer } from './types.ts';
 import {
   APEX_MAX_ANGLE_DEG,
@@ -1596,67 +1595,6 @@ test('VectorForge 5-Part Upgrade: Scale Invariance, 90° Corner Snap, Spur/Text/
   assert.equal(latticeNorm.outerCount, 1);
   assert.equal(latticeNorm.holeCount, 34);
 });
-
-test('Canonical VectorDocument preserves confidence, sourceRegion, tileIndex, and prunes unreferenced tile prototypes on contourFilter', () => {
-  const bracket = SAMPLE_FIXTURES.find((f) => f.id === 'orthographic-bracket')!;
-  const res = vectorizeCncRaster(bracket.buildBuffer(), 100, 'auto', undefined, {
-    symmetryMode: 'mirror_x',
-  });
-  assert.ok(res.document);
-  assert.equal(res.document.metadata?.symmetryMode, 'mirror_x');
-  assert.equal(res.document.metadata?.tileRepeatApplied, false);
-  const entitiesWithMeta = res.document.entities.filter(
-    (e) => e.confidence !== undefined && e.sourceRegion !== undefined,
-  );
-  assert.ok(entitiesWithMeta.length >= 1, 'Expected confidence and sourceRegion metadata on canonical entities');
-  assert.ok(
-    entitiesWithMeta.every((e) => (e.confidence ?? 0) > 0 && (e.confidence ?? 2) <= 1),
-    'Confidence values must stay normalized within (0, 1]',
-  );
-
-  // TileRepeat + contourFilter('outer_only') must prune unused __proto__ entities
-  const chassis = SAMPLE_FIXTURES.find((f) => f.id === 'slotted-chassis-plate')!;
-  const tiledOuterOnly = vectorizeCncRaster(chassis.buildBuffer(), 120, 'polygonal_fretwork', undefined, {
-    tileRepeat: { enabled: true, cols: 2, rows: 2, sourceUnit: 'top_left', mirrorAlternate: false, weldToleranceMm: 0.05 },
-    contourFilter: 'outer_only',
-  });
-  assert.ok(tiledOuterOnly.document);
-  assert.equal(tiledOuterOnly.holeCount, 0);
-  const danglingProtos = tiledOuterOnly.document.entities.filter(
-    (e) => e.parentId === '__proto__' && !tiledOuterOnly.document!.entities.some((o) => o.kind === 'instance' && o.sourceId === e.id),
-  );
-  assert.equal(danglingProtos.length, 0, 'Filtered __proto__ prototypes without active instances must be pruned');
-
-  // Native tiled vectorizer stamps global sourceRegion including tileIndex
-  const bigBuf: RasterBuffer = {
-    width: 1280,
-    height: 960,
-    data: new Uint8ClampedArray(1280 * 960 * 4).fill(255),
-  };
-  for (let y = 120; y < 840; y++) {
-    for (let x = 140; x < 1140; x++) {
-      if (x < 156 || x > 1124 || y < 136 || y > 824) {
-        const idx = (y * 1280 + x) * 4;
-        bigBuf.data[idx] = 0;
-        bigBuf.data[idx + 1] = 0;
-        bigBuf.data[idx + 2] = 0;
-      }
-    }
-  }
-  const tiledRes = vectorizeTiledNative({
-    source: bigBuf,
-    targetWidthMm: 200,
-    mode: 'polygonal_fretwork',
-    options: {},
-    vectorizeTileFn: vectorizeCncRaster,
-  });
-  assert.ok(tiledRes.document);
-  assert.ok(
-    tiledRes.document.entities.some((e) => e.sourceRegion?.tileIndex !== undefined),
-    'Tiled vectorizer entities must carry sourceRegion.tileIndex',
-  );
-});
-
 
 
 

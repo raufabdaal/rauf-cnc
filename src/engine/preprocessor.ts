@@ -285,7 +285,7 @@ function resampleSeparableLanczosFloat(
  * Computes optimal noise area cutoff automatically from source dimensions.
  */
 export function computeAutoMinAreaPx2(origW: number, origH: number): number {
-  return Math.max(4, Math.round(origW * origH * 0.000015));
+  return Math.max(4, Math.round(origW * origH * 0.00002));
 }
 
 /**
@@ -414,6 +414,31 @@ function hasUnevenIllumination(gray: Float32Array, width: number, height: number
   return maxBg - minBg > 32;
 }
 
+function hasUniformBrightBorder(gray: Float32Array, width: number, height: number): boolean {
+  if (width < 24 || height < 24) return false;
+  let sum = 0;
+  let sumSq = 0;
+  let bright = 0;
+  let total = 0;
+  const pad = Math.min(3, Math.max(1, Math.floor(Math.min(width, height) * 0.01)));
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const isEdgeY = y < pad || y >= height - pad;
+    for (let x = 0; x < width; x++) {
+      if (!isEdgeY && x >= pad && x < width - pad) continue;
+      const v = gray[row + x];
+      sum += v;
+      sumSq += v * v;
+      if (v >= 220) bright++;
+      total++;
+    }
+  }
+  if (total === 0) return false;
+  const mean = sum / total;
+  const variance = Math.max(0, sumSq / total - mean * mean);
+  return bright / total >= 0.9 && mean >= 232 && Math.sqrt(variance) < 16;
+}
+
 /**
  * Detects soft 3D renders, directional lighting gradients, and blurred drop shadows
  * (broad areas of smooth luminance ramps rather than hard flat-color edges).
@@ -515,6 +540,94 @@ function morphCloseGray(
   }
 
   return eroded;
+}
+
+function despeckleBinaryMask(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  maxFgSpeckArea: number,
+  maxBgPinholeArea: number,
+  inkField?: Float32Array,
+  isoLevel = 127.5,
+): void {
+  if (width < 8 || height < 8) return;
+  const total = width * height;
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  const compPixels: number[] = [];
+
+  for (let start = 0; start < total; start++) {
+    if (visited[start]) continue;
+    const val = mask[start];
+    const limitArea = val > 0 ? maxFgSpeckArea : maxBgPinholeArea;
+    if (limitArea <= 0) {
+      visited[start] = 1;
+      continue;
+    }
+    visited[start] = 1;
+    let qHead = 0;
+    let qTail = 0;
+    queue[qTail++] = start;
+    let touchesBorder = false;
+    let area = 0;
+    compPixels.length = 0;
+
+    while (qHead < qTail) {
+      const idx = queue[qHead++];
+      area++;
+      if (area <= limitArea) {
+        compPixels.push(idx);
+      }
+      const x = idx % width;
+      const y = (idx - x) / width;
+      if (x === 0 || x === width - 1 || y === 0 || y === height - 1) {
+        touchesBorder = true;
+      }
+      if (x > 0) {
+        const n = idx - 1;
+        if (!visited[n] && mask[n] === val) {
+          visited[n] = 1;
+          queue[qTail++] = n;
+        }
+      }
+      if (x + 1 < width) {
+        const n = idx + 1;
+        if (!visited[n] && mask[n] === val) {
+          visited[n] = 1;
+          queue[qTail++] = n;
+        }
+      }
+      if (y > 0) {
+        const n = idx - width;
+        if (!visited[n] && mask[n] === val) {
+          visited[n] = 1;
+          queue[qTail++] = n;
+        }
+      }
+      if (y + 1 < height) {
+        const n = idx + width;
+        if (!visited[n] && mask[n] === val) {
+          visited[n] = 1;
+          queue[qTail++] = n;
+        }
+      }
+    }
+
+    if (area <= limitArea && (val > 0 || !touchesBorder)) {
+      const flipVal = val > 0 ? 0 : 1;
+      for (let k = 0; k < compPixels.length; k++) {
+        const idx = compPixels[k];
+        mask[idx] = flipVal;
+        if (inkField) {
+          inkField[idx] =
+            flipVal > 0
+              ? Math.max(inkField[idx], Math.min(255, isoLevel + 24))
+              : Math.min(inkField[idx], Math.max(0, isoLevel - 24));
+        }
+      }
+    }
+  }
 }
 
 function normalizeShadingByMorphClose(
@@ -1101,10 +1214,12 @@ export function preprocessForCnc(
     }
   }
 
-  // Detect 3D lighting / drop shadows / uneven shading and divide by morphological closing background
-  const needsShadingNorm =
-    hasUnevenIllumination(polishedGray, width, height) ||
-    hasSmoothShadingGradient(polishedGray, width, height);
+  // Detect 3D lighting / drop shadows / uneven shading and divide by morphological closing background.
+  // Clean white-background graphics (uniform bright border + even illumination) skip Sauvola porosity.
+  const unevenIllum = hasUnevenIllumination(polishedGray, width, height);
+  const smoothShading = hasSmoothShadingGradient(polishedGray, width, height);
+  const uniformWhiteBorder = hasUniformBrightBorder(polishedGray, width, height);
+  const needsShadingNorm = unevenIllum || (smoothShading && !uniformWhiteBorder);
 
   const workGray = needsShadingNorm
     ? normalizeShadingByMorphClose(polishedGray, width, height)
@@ -1172,6 +1287,17 @@ export function preprocessForCnc(
   const shouldCloseMask =
     resolvedSmooth > 0.05 || needsShadingNorm || upscaleFactor > 1.05 || longest < 900;
   const binaryMask = shouldCloseMask ? morphClose2x2(rawMask, width, height) : rawMask;
+  const maxSpeckPx = Math.max(3, Math.round((needsShadingNorm ? 9 : 4) * upscaleFactor * upscaleFactor));
+  const maxPinholePx = Math.max(3, Math.round((needsShadingNorm ? 12 : 4) * upscaleFactor * upscaleFactor));
+  despeckleBinaryMask(
+    binaryMask,
+    width,
+    height,
+    maxSpeckPx,
+    maxPinholePx,
+    inkField,
+    isoLevel,
+  );
   const edt = computeEuclideanDistanceTransform(binaryMask, width, height);
 
   const versions: PreprocessingVersionRecord[] = [

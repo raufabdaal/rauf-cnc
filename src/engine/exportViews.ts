@@ -281,7 +281,7 @@ export function resolveExportViewPayload(params: {
     const ctDoc =
       result.dualView?.contourDocument ??
       result.contourDocument ??
-      (result.document
+      (result.resolvedMode !== 'cad_centerline' && result.document
         ? filterVectorDocumentLayers(result.document, [...OUTER_LAYER_IDS, ...POCKET_LAYER_IDS])
         : undefined);
     const ctSvg =

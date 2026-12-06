@@ -115,7 +115,7 @@ async def vectorize_endpoint(
             headers={"Content-Disposition": f'attachment; filename="{stem}.svg"'},
         )
     if response_format == "dxf":
-        dxf_bytes = export_dxf(result.document or result.svg)
+        dxf_bytes = export_dxf(result.svg)
         return Response(
             content=dxf_bytes,
             media_type="application/dxf",
@@ -161,15 +161,6 @@ async def vectorize_endpoint(
             "centerline_svg": result.centerline_svg,
             "contour_svg": result.contour_svg,
             "dual_view": result.dual_view,
-            "document_stats": (
-                {
-                    "entity_count": len(result.document.entities),
-                    "group_count": len(result.document.groups),
-                    "relationship_count": len(result.document.relationships),
-                }
-                if result.document is not None
-                else None
-            ),
         }
     )
 

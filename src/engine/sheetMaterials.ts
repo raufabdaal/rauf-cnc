@@ -96,8 +96,8 @@ export const MACHINE_PROFILES: Record<MachineProfileId, MachineProfileSpec> = {
   },
   waterjet: {
     id: 'waterjet',
-    label: 'Waterjet (Abrasive 2D Sheet)',
-    shortLabel: 'Waterjet',
+    label: 'Waterjet / 2D Knife (Abrasive / Drag Sheet)',
+    shortLabel: 'Waterjet / 2D Knife',
     defaultPostProcessor: 'fanuc_2d',
     minHoleThicknessMultiplier: 1.0,
     rapidRateMmMin: 7500,
@@ -112,7 +112,7 @@ export const POST_PROCESSOR_OPTIONS: ReadonlyArray<{
 }> = [
   { id: 'grbl_laser', label: 'GRBL / Laser (G21 mm, M4/M5)' },
   { id: 'mach3_plasma', label: 'Mach3 / Plasma (G21 mm, M03/M05 + G04)' },
-  { id: 'fanuc_2d', label: 'Generic Fanuc / Standard 2D CNC' },
+  { id: 'fanuc_2d', label: 'Generic 2D CNC (G21 mm, M03/M05)' },
 ];
 
 export const SHEET_MATERIALS: Record<SheetMaterialId, MaterialCatalogSpec> = {
